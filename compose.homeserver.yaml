@@ -1,0 +1,27 @@
+name: food-log
+
+services:
+  bot:
+    build: .
+    network_mode: "container:home-vpn"
+    user: "${FOOD_LOG_UID:-1000}:${FOOD_LOG_GID:-1000}"
+    volumes:
+      - type: bind
+        source: ./.env
+        target: /app/.env
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ./data
+        target: /app/data
+        bind:
+          create_host_path: false
+    restart: unless-stopped
+    stop_signal: SIGINT
+    stop_grace_period: 2m
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
