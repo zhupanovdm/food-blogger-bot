@@ -1,0 +1,5 @@
+*
+!requirements.lock.txt
+!food_log/
+!food_log/**
+**/__pycache__/
