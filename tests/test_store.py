@@ -22,6 +22,21 @@ def result(kcal=195):
 
 
 class StoreTests(unittest.TestCase):
+    def test_release_broadcast_survives_restart_and_excludes_revoked_groups(self):
+        self.db.register_legacy_diary(-100, 7)
+        self.db.register_legacy_diary(-200, 8)
+        self.db.register_legacy_diary(-300, 9)
+        with self.db.conn:
+            self.db.conn.execute("UPDATE diaries SET revoked=1 WHERE chat=-300")
+        self.db.announce_release("1.4.0", "Пользовательские изменения")
+        self.db.close()
+        self.db = Store(self.path)
+        self.db.announce_release("1.4.0", "Пользовательские изменения")
+        self.assertEqual([row["chat"] for row in self.db.outgoing()], [-200, -100])
+        self.assertTrue(all(row["reply"] is None for row in self.db.outgoing()))
+        self.db.announce_release("1.4.1", "Некоторые ошибки были исправлены.")
+        self.assertEqual(len(self.db.outgoing()), 4)
+
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.path = Path(self.tmp.name) / "food.sqlite3"
@@ -80,7 +95,7 @@ class StoreTests(unittest.TestCase):
             self.db.finish(meal, assessment, "text")
         # Correction keeps the original source time and previous assessment.
         self.db.add_note(2, 100, "съел половину", now=10)
-        days = self.db.daily(now, 8)
+        days = self.db.daily(-100, now, 8)
         today = days[-1]
         self.assertEqual(today["timezone"], "Europe/Moscow")
         self.assertEqual([m["totals"]["kcal"] for m in today["meals"]], [101, 100])
@@ -122,7 +137,7 @@ class StoreTests(unittest.TestCase):
         self.db.add_note(meal, 20, "съел всё", now=5)
         self.assertEqual(self.db.notes(meal), ["съел всё"])
         self.db.finish(meal, result(390), "corrected")
-        report = self.db.report(datetime.fromtimestamp(photo()["date"], timezone.utc), 1)
+        report = self.db.report(-100, datetime.fromtimestamp(photo()["date"], timezone.utc), 1)
         self.assertIn("390 ккал", report)
         self.assertNotIn("585", report)
 
@@ -130,7 +145,7 @@ class StoreTests(unittest.TestCase):
         stamp = int(datetime(2026, 11, 14, 21, 1, tzinfo=timezone.utc).timestamp())
         meal = self.db.add_photo(photo(stamp=stamp), now=0)
         self.db.finish(meal, result(), "text")
-        text = self.db.report(datetime(2026, 11, 15, 1, tzinfo=timezone.utc), 7)
+        text = self.db.report(-100, datetime(2026, 11, 15, 1, tzinfo=timezone.utc), 7)
         self.assertIn("15.11: 195 ккал", text)
         self.assertIn("14.11: нет записей", text)
         self.assertIn("за дни с записями (1): 195", text)
@@ -142,7 +157,7 @@ class StoreTests(unittest.TestCase):
         for _ in range(3):
             self.db.fail(meal, now=10)
         self.assertIsNone(self.db.next_meal(now=1000))
-        text = self.db.report(datetime.fromtimestamp(photo()["date"], timezone.utc), 1)
+        text = self.db.report(-100, datetime.fromtimestamp(photo()["date"], timezone.utc), 1)
         self.assertIn("195 ккал", text)
         self.assertIn("ошиб", text.lower())
 
@@ -151,14 +166,14 @@ class StoreTests(unittest.TestCase):
         pending = Assessment(status="clarify", items=[], explanation="", question="Вес всей порции?")
         self.db.finish(meal, pending, "question")
         self.assertIsNone(self.db.next_meal(now=1000))
-        text = self.db.report(datetime.fromtimestamp(photo()["date"], timezone.utc), 1)
+        text = self.db.report(-100, datetime.fromtimestamp(photo()["date"], timezone.utc), 1)
         self.assertIn("нет записей", text)
         self.assertIn("уточнен", text)
 
     def test_daily_chart_data_preserves_missing_and_totals(self):
         meal = self.db.add_photo(photo(), now=0)
         self.db.finish(meal, result(), "text")
-        days = self.db.daily(datetime.fromtimestamp(photo()["date"], timezone.utc), 7)
+        days = self.db.daily(-100, datetime.fromtimestamp(photo()["date"], timezone.utc), 7)
         self.assertEqual(len(days), 7)
         self.assertIsNone(days[-2]["totals"])
         self.assertEqual(days[-1]["totals"]["kcal"], 195)
@@ -166,10 +181,44 @@ class StoreTests(unittest.TestCase):
         self.assertNotIn("gl_incomplete", days[-1])
 
     def test_goal_persists_after_reopening(self):
-        self.db.set_goal(2200)
+        self.db.register_legacy_diary(-100, 7)
+        with self.db.conn:
+            self.db.set_goal(-100, 2200)
         self.db.close()
         self.db = Store(self.path)
-        self.assertEqual(self.db.goal(), 2200)
+        self.assertEqual(self.db.goal(-100), 2200)
+
+    def test_existing_diary_import_keeps_original_goal_and_meal(self):
+        meal = self.db.add_photo(photo(), now=0)
+        self.db.finish(meal, result(), "оценка")
+        with self.db.conn:
+            self.db.conn.execute("INSERT INTO settings VALUES ('goal','2200')")
+        self.db.close()
+        self.db = Store(self.path)
+        self.db.register_legacy_diary(-100, 7)
+        self.assertEqual(self.db.goal(-100), 2200)
+        now = datetime.fromtimestamp(photo()["date"], timezone.utc)
+        self.assertEqual(self.db.daily(-100, now)[-1]["totals"]["kcal"], 195)
+        with self.db.conn:
+            self.db.set_goal(-100, 2100)
+        self.db.register_legacy_diary(-100, 7)
+        self.assertEqual(self.db.goal(-100), 2100)
+
+    def test_analysis_budget_is_persistent_and_shared_across_diaries(self):
+        self.db.register_legacy_diary(-100, 7)
+        self.db.register_legacy_diary(-200, 8)
+        for chat in (-100, -200):
+            for mid in (15, 16):
+                msg = dict(photo(), chat={"id": chat}, message_id=mid)
+                self.db.add_photo(msg, now=0)
+        self.assertEqual(self.db.next_diary_meal(10, per_diary=1, total=2)["chat"], -100)
+        self.db.record_analysis_attempt(-100, 10)
+        self.db.close()
+        self.db = Store(self.path)
+        self.assertEqual(self.db.next_diary_meal(11, per_diary=1, total=2)["chat"], -200)
+        self.db.record_analysis_attempt(-200, 11)
+        self.assertIsNone(self.db.next_diary_meal(12, per_diary=2, total=2))
+        self.assertIsNotNone(self.db.next_diary_meal(3600, per_diary=1, total=2))
 
     def test_pending_album_survives_restart_with_image_order(self):
         with self.db.conn:
