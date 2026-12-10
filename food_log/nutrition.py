@@ -5,6 +5,15 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 Amount = Annotated[float, Field(ge=0, le=100000, allow_inf_nan=False)]
 
 
+class LabelNutrition(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    reference_grams: Annotated[float, Field(gt=0, le=100000, allow_inf_nan=False)]
+    kcal: Amount | None = None
+    protein: Amount | None = None
+    fat: Amount | None = None
+    carbs: Amount | None = None
+
+
 class Item(BaseModel):
     model_config = ConfigDict(extra="forbid")
     name: str
@@ -15,6 +24,8 @@ class Item(BaseModel):
     protein: Amount
     fat: Amount
     carbs: Amount
+    # В дневник сохраняются рассчитанные значения, через API получаем исходные.
+    label: LabelNutrition | None = Field(default=None, exclude=True)
 
     @model_validator(mode="before")
     @classmethod
@@ -24,6 +35,17 @@ class Item(BaseModel):
             return {key: item for key, item in value.items()
                     if key not in ("gi_key", "available_carbs")}
         return value
+
+    @model_validator(mode="after")
+    def apply_label(self):
+        if self.label is not None:
+            values = self.label.model_dump(exclude={"reference_grams"}, exclude_none=True)
+            for name, value in values.items():
+                amount = value * self.portion_grams / self.label.reference_grams
+                if not 0 <= amount <= 100000:
+                    raise ValueError(f"{name}: значение с этикетки выходит за допустимые пределы")
+                setattr(self, name, amount)
+        return self
 
 
 class Assessment(BaseModel):

@@ -26,6 +26,24 @@ class NutritionTests(unittest.TestCase):
                             eaten_fraction=1, kcal=195)], explanation="", question="")
         self.assertEqual(result.totals()["kcal"], 195)
 
+    def test_label_is_scaled_before_applying_eaten_fraction(self):
+        result = PhotoAssessment(status="ok", explanation="", items=[
+            item(portion_grams=240, kcal=385, label={
+                "reference_grams": 100, "kcal": 159, "protein": 8, "fat": 7, "carbs": 16,
+            }),
+        ])
+        self.assertAlmostEqual(result.totals()["kcal"], 190.8)
+        self.assertAlmostEqual(result.totals()["protein"], 9.6)
+        saved = Assessment.model_validate_json(result.model_dump_json())
+        self.assertEqual(saved.totals(), result.totals())
+
+    def test_partial_label_overrides_only_readable_values(self):
+        result = item(portion_grams=150, eaten_fraction=1,
+                      label={"reference_grams": 300, "kcal": 480, "fat": 0})
+        self.assertEqual(result.kcal, 240)
+        self.assertEqual(result.fat, 0)
+        self.assertEqual(result.protein, 9)
+
     def test_invalid_numbers_are_rejected(self):
         for change in ({"kcal": -1}, {"fat": float("nan")},
                        {"eaten_fraction": 1.1}, {"carbs": float("inf")}):
