@@ -1,9 +1,12 @@
+import hashlib
 import json
+import secrets
 import sqlite3
 from datetime import datetime, timedelta, timezone as utc_timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
+from .limits import DEFAULT_LIMITS
 from .nutrition import Assessment, format_totals
 
 
@@ -36,6 +39,19 @@ class Store:
                 id INTEGER PRIMARY KEY, chat INTEGER, reply INTEGER,
                 meal INTEGER REFERENCES meals(id), body TEXT, sent INTEGER DEFAULT 0);
             CREATE TABLE IF NOT EXISTS settings (name TEXT PRIMARY KEY, value TEXT);
+            CREATE TABLE IF NOT EXISTS announced_releases (version TEXT PRIMARY KEY);
+            CREATE TABLE IF NOT EXISTS diaries (
+                id INTEGER PRIMARY KEY, chat INTEGER NOT NULL UNIQUE,
+                owner INTEGER NOT NULL, goal REAL);
+            CREATE TABLE IF NOT EXISTS invites (digest TEXT PRIMARY KEY, expires REAL NOT NULL);
+            CREATE UNIQUE INDEX IF NOT EXISTS invites_reference ON invites(substr(digest,1,16));
+            CREATE TABLE IF NOT EXISTS analysis_usage (
+                diary INTEGER PRIMARY KEY, attempts INTEGER NOT NULL, hour INTEGER NOT NULL);
+            CREATE TABLE IF NOT EXISTS work_usage (
+                diary INTEGER PRIMARY KEY, attempts INTEGER NOT NULL, minute INTEGER NOT NULL);
+            CREATE INDEX IF NOT EXISTS meals_chat_date ON meals(chat,eaten_at);
+            CREATE INDEX IF NOT EXISTS meals_pending ON meals(ready) WHERE state='pending';
+            CREATE INDEX IF NOT EXISTS outbox_pending ON outbox(chat) WHERE sent=0;
             CREATE TABLE IF NOT EXISTS outbox_media (
                 entry INTEGER REFERENCES outbox(id), position INTEGER, image BLOB NOT NULL,
                 PRIMARY KEY(entry,position));
@@ -45,7 +61,8 @@ class Store:
             self.conn.execute("ALTER TABLE meals ADD COLUMN original_at INTEGER")
             self.conn.execute("UPDATE meals SET original_at=eaten_at")
         columns = {r[1] for r in self.conn.execute("PRAGMA table_info(outbox)")}
-        for name, declaration in (("kind", "TEXT DEFAULT 'text'"), ("image", "BLOB")):
+        for name, declaration in (("kind", "TEXT DEFAULT 'text'"), ("image", "BLOB"),
+                                  ("send_after", "REAL NOT NULL DEFAULT 0")):
             if name not in columns:
                 self.conn.execute(f"ALTER TABLE outbox ADD COLUMN {name} {declaration}")
         for table in ("photos", "notes"):
@@ -61,10 +78,91 @@ class Store:
                     self.conn.execute("UPDATE photos SET sent_at=(SELECT original_at FROM meals WHERE id=photos.meal)")
                 else:
                     self.conn.execute("UPDATE notes SET sent_at=updated_at")
+        for table, fields in (
+            ("diaries", (("paused_until", "REAL NOT NULL DEFAULT 0"), ("revoked", "REAL"))),
+            ("invites", (("label", "TEXT"), ("diary", "INTEGER REFERENCES diaries(id)"), ("revoked", "REAL"))),
+        ):
+            columns = {r[1] for r in self.conn.execute(f"PRAGMA table_info({table})")}
+            for name, declaration in fields:
+                if name not in columns:
+                    self.conn.execute(f"ALTER TABLE {table} ADD COLUMN {name} {declaration}")
         self.conn.commit()
 
     def close(self):
         self.conn.close()
+
+    def announce_release(self, version, text):
+        with self.conn:
+            inserted = self.conn.execute("INSERT OR IGNORE INTO announced_releases VALUES (?)",
+                                         (version,)).rowcount
+            if inserted:
+                for diary in self.conn.execute("SELECT chat FROM diaries WHERE revoked IS NULL"):
+                    self.queue(diary["chat"], None, text)
+
+    def register_legacy_diary(self, chat, owner):
+        with self.conn:
+            self.conn.execute("""INSERT OR IGNORE INTO diaries(id,chat,owner,goal)
+                VALUES (?,?,?,(SELECT value FROM settings WHERE name='goal'))""", (chat, chat, owner))
+
+    def owner(self, chat):
+        row = self.conn.execute("SELECT owner FROM diaries WHERE chat=?", (chat,)).fetchone()
+        return row[0] if row else None
+
+    def diary(self, chat):
+        return self.conn.execute("SELECT * FROM diaries WHERE chat=?", (chat,)).fetchone()
+
+    def pause_diary(self, chat, until):
+        with self.conn:
+            self.conn.execute("UPDATE diaries SET paused_until=? WHERE chat=?", (until, chat))
+
+    def issue_invite(self, now, label=None, ttl=DEFAULT_LIMITS.invite_ttl_seconds):
+        code = secrets.token_urlsafe(18)
+        self.conn.execute("INSERT INTO invites(digest,expires,label) VALUES (?,?,?)",
+                          (self.invite_digest(code), now + ttl, label))
+        return code
+
+    def invites(self, page):
+        return self.conn.execute("""SELECT substr(i.digest,1,16) AS ref, i.label, i.expires, i.revoked,
+            d.owner, d.chat, d.paused_until FROM invites i LEFT JOIN diaries d ON i.diary=d.id
+            ORDER BY i.rowid DESC LIMIT 11 OFFSET ?""", ((page - 1) * 10,)).fetchall()
+
+    def revoke_invite(self, ref, now):
+        row = self.conn.execute("""UPDATE invites SET revoked=? WHERE substr(digest,1,16)=?
+            AND revoked IS NULL AND (expires>? OR diary IS NOT NULL) RETURNING diary""",
+                                (now, ref, now)).fetchone()
+        if row and row["diary"] is not None:
+            self.conn.execute("UPDATE diaries SET revoked=? WHERE id=?", (now, row["diary"]))
+        return row
+
+    @staticmethod
+    def invite_digest(code):
+        return hashlib.sha256(code.encode()).hexdigest()
+
+    def valid_invite(self, code, now):
+        return self.conn.execute("""SELECT 1 FROM invites WHERE digest=? AND expires>?
+            AND diary IS NULL AND revoked IS NULL""",
+                                 (self.invite_digest(code), now)).fetchone() is not None
+
+    def activate(self, chat, owner, code, now):
+        # Both writes run in the same transaction as the activation reply.
+        if self.conn.execute("SELECT 1 FROM diaries WHERE chat=? OR id=?", (chat, chat)).fetchone():
+            return False
+        if not self.valid_invite(code, now):
+            return False
+        self.conn.execute("INSERT INTO diaries(id,chat,owner) VALUES (?,?,?)", (chat, chat, owner))
+        self.conn.execute("UPDATE invites SET diary=? WHERE digest=?", (chat, self.invite_digest(code)))
+        return True
+
+    def migrate_group(self, old, new):
+        return self.conn.execute("UPDATE OR IGNORE diaries SET chat=? WHERE chat=?", (new, old)).rowcount
+
+    def destination(self, chat):
+        row = self.conn.execute("SELECT chat FROM diaries WHERE id=?", (chat,)).fetchone()
+        return row[0] if row else chat
+
+    def diary_chats(self, chat):
+        row = self.conn.execute("SELECT id FROM diaries WHERE chat=?", (chat,)).fetchone()
+        return chat, row[0] if row else chat
 
     def offset(self):
         return self.conn.execute("SELECT value FROM cursor WHERE id=1").fetchone()[0]
@@ -90,10 +188,20 @@ class Store:
         # Удаляем обработанное событие: нужные данные уже в meals/photos/notes/outbox.
         self.conn.execute("DELETE FROM inbox WHERE id=?", (update_id,))
 
+    @staticmethod
+    def photo_identity(msg):
+        chat, mid = msg["chat"]["id"], msg["message_id"]
+        media_group = msg.get("media_group_id")
+        return f"{chat}:album:{media_group}" if media_group else f"{chat}:photo:{mid}"
+
+    def food_is_pending(self, identity):
+        return self.conn.execute("SELECT 1 FROM meals WHERE identity=? AND state='pending'",
+                                 (identity,)).fetchone() is not None
+
     def add_photo(self, msg, now, edited=False, sequence=0):
         chat, mid = msg["chat"]["id"], msg["message_id"]
         ready = now + (8 if msg.get("media_group_id") else 2)
-        identity = f"{chat}:" + ("album:" + msg["media_group_id"] if msg.get("media_group_id") else f"photo:{mid}")
+        identity = self.photo_identity(msg)
         existing = self.conn.execute("SELECT * FROM photos WHERE chat=? AND message=?", (chat, mid)).fetchone()
         if existing:
             meal = existing["meal"]
@@ -144,9 +252,10 @@ class Store:
         row = self.conn.execute("SELECT meal FROM links WHERE chat=? AND message=?", (chat, message)).fetchone()
         return row[0] if row else None
 
-    def add_note(self, meal, message, body, now, edited=False, version=None, sequence=0, sent_at=None):
+    def add_note(self, meal, message, body, now, edited=False, version=None, sequence=0, sent_at=None, chat=None):
         row = self.conn.execute("SELECT * FROM meals WHERE id=?", (meal,)).fetchone()
-        chat = row["chat"]
+        if chat is None:
+            chat = row["chat"]
         version = int(now) if version is None else version
         existing = self.conn.execute("SELECT * FROM notes WHERE chat=? AND message=?", (chat, message)).fetchone()
         if existing:
@@ -175,19 +284,54 @@ class Store:
         captions = [{"kind": "caption", "body": row["caption"], "version": row["updated_at"], "sequence": row["updated_seq"], "sent_at": row["sent_at"]}
                     for row in self.conn.execute("SELECT * FROM photos WHERE meal=? ORDER BY message", (meal,))]
         notes = [{"kind": "correction", "body": row["body"], "version": row["updated_at"], "sequence": row["updated_seq"], "sent_at": row["sent_at"]}
-                 for row in self.conn.execute("SELECT * FROM notes WHERE meal=? ORDER BY message", (meal,))]
+                    for row in self.conn.execute("SELECT * FROM notes WHERE meal=? ORDER BY message", (meal,))]
         return sorted(captions + notes, key=lambda event: (event["version"], event["sequence"]))
 
     def latest_meal(self, chat, timestamp):
-        row = self.conn.execute("""SELECT id FROM meals WHERE chat=? AND original_at<=? AND original_at>=?
+        row = self.conn.execute("""SELECT id FROM meals WHERE chat IN (?,?) AND original_at<=? AND original_at>=?
                                   ORDER BY original_at DESC,source DESC LIMIT 1""",
-                                (chat, timestamp, timestamp - 86400)).fetchone()
+                                (*self.diary_chats(chat), timestamp, timestamp - 86400)).fetchone()
         return row[0] if row else None
 
     def next_meal(self, now):
         row = self.conn.execute("SELECT * FROM meals WHERE state='pending' AND ready<=? ORDER BY id LIMIT 1",
                                 (now,)).fetchone()
         return dict(row) if row else None
+
+    def next_diary_meal(self, now, per_diary, total, per_minute=DEFAULT_LIMITS.preparations_per_diary_per_minute):
+        hour = int(now // 3600)
+        minute = int(now // 60)
+        if self.conn.execute("SELECT COALESCE(SUM(attempts),0) FROM analysis_usage WHERE hour=?",
+                             (hour,)).fetchone()[0] >= total:
+            return None
+        row = self.conn.execute("""SELECT m.*, d.id AS diary FROM meals m
+            JOIN diaries d ON m.chat=d.chat OR m.chat=d.id
+            LEFT JOIN analysis_usage u ON u.diary=d.id AND u.hour=?
+            LEFT JOIN work_usage w ON w.diary=d.id AND w.minute=?
+            WHERE m.state='pending' AND m.ready<=? AND d.revoked IS NULL AND d.paused_until<=?
+            AND COALESCE(u.attempts,0)<? AND COALESCE(w.attempts,0)<?
+            ORDER BY COALESCE(w.attempts,0), m.id LIMIT 1""",
+                                (hour, minute, now, now, per_diary, per_minute)).fetchone()
+        if row is not None:
+            with self.conn:
+                self.conn.execute("""INSERT INTO work_usage VALUES (?,1,?) ON CONFLICT(diary)
+                    DO UPDATE SET attempts=CASE WHEN minute=excluded.minute THEN attempts+1 ELSE 1 END,
+                    minute=excluded.minute""", (row["diary"], minute))
+        return row
+
+    def record_analysis_attempt(self, diary, now):
+        with self.conn:
+            self.conn.execute("""INSERT INTO analysis_usage VALUES (?,1,?) ON CONFLICT(diary)
+                DO UPDATE SET attempts=CASE WHEN hour=excluded.hour THEN attempts+1 ELSE 1 END,
+                hour=excluded.hour""", (diary, int(now // 3600)))
+
+    def pending_meals(self, chat):
+        return self.conn.execute("SELECT COUNT(*) FROM meals WHERE chat IN (?,?) AND state='pending'",
+                                 self.diary_chats(chat)).fetchone()[0]
+
+    def correction_limit_reached(self, meal, limit):
+        return self.conn.execute("SELECT 1 FROM notes WHERE meal=? LIMIT 1 OFFSET ?",
+                                 (meal, limit - 1)).fetchone() is not None
 
     def finish(self, meal, assessment, text, eaten_at=None):
         with self.conn:
@@ -234,15 +378,14 @@ class Store:
         self.conn.executemany("INSERT INTO outbox_media VALUES (?,?,?)",
                               [(entry, index, image) for index, image in enumerate(images)])
 
-    def goal(self):
-        row = self.conn.execute("SELECT value FROM settings WHERE name='goal'").fetchone()
-        return float(row[0]) if row else None
+    def goal(self, chat):
+        row = self.conn.execute("SELECT goal FROM diaries WHERE chat=?", (chat,)).fetchone()
+        return row[0] if row else None
 
-    def set_goal(self, value):
-        self.conn.execute("INSERT OR REPLACE INTO settings VALUES ('goal',?)", (str(value),))
-        self.conn.commit()
+    def set_goal(self, chat, value):
+        self.conn.execute("UPDATE diaries SET goal=? WHERE chat=?", (value, chat))
 
-    def daily(self, now, days=7, timezone="Europe/Moscow"):
+    def daily(self, chat, now, days=7, timezone="Europe/Moscow"):
         zone = ZoneInfo(timezone)
         end = now.astimezone(zone).date()
         start = end - timedelta(days=days-1)
@@ -250,7 +393,10 @@ class Store:
             date=start + timedelta(days=i), totals=None, meals=[], timezone=timezone,
             is_today=(start + timedelta(days=i) == end), pending=0, errors=0)
             for i in range(days)}
-        for row in self.conn.execute("SELECT * FROM meals ORDER BY eaten_at, id"):
+        lower = datetime.combine(start, datetime.min.time(), zone).timestamp()
+        upper = datetime.combine(end + timedelta(days=1), datetime.min.time(), zone).timestamp()
+        for row in self.conn.execute("""SELECT * FROM meals WHERE chat IN (?,?) AND eaten_at>=? AND eaten_at<?
+                                     ORDER BY eaten_at, id""", (*self.diary_chats(chat), lower, upper)):
             day = datetime.fromtimestamp(row["eaten_at"], zone).date()
             if day not in buckets:
                 continue
@@ -270,28 +416,37 @@ class Store:
                 bucket["totals"][key] += value
         return list(buckets.values())
 
-    def outgoing(self):
-        entries = [dict(r) for r in self.conn.execute("SELECT * FROM outbox WHERE sent=0 ORDER BY id LIMIT 20")]
+    def outgoing(self, now=0):
+        entries = [dict(r) for r in self.conn.execute("""SELECT o.* FROM outbox o WHERE o.sent=0
+            AND NOT EXISTS (SELECT 1 FROM outbox delayed WHERE delayed.chat=o.chat
+                            AND delayed.sent=0 AND delayed.send_after>?)
+            ORDER BY o.id LIMIT 20""", (now,))]
         for entry in entries:
             if entry["kind"] == "album":
                 entry["images"] = [row[0] for row in self.conn.execute(
                     "SELECT image FROM outbox_media WHERE entry=? ORDER BY position", (entry["id"],))]
         return entries
 
-    def delivered(self, entry, message_id):
+    def defer_outgoing(self, chat, until):
         with self.conn:
-            if entry["meal"] is not None:
-                self.link(entry["chat"], message_id, entry["meal"])
-            self.conn.execute("UPDATE outbox SET sent=1,image=NULL WHERE id=?", (entry["id"],))
+            self.conn.execute("UPDATE outbox SET send_after=MAX(send_after,?) WHERE chat=? AND sent=0",
+                              (until, chat))
+
+    def delivered(self, entry, message_id, chat=None):
+        with self.conn:
+            if entry["meal"] is not None and message_id is not None:
+                self.link(entry["chat"] if chat is None else chat, message_id, entry["meal"])
+            self.conn.execute("""UPDATE outbox SET sent=1,image=NULL,
+                body=CASE WHEN chat>0 THEN '' ELSE body END WHERE id=?""", (entry["id"],))
             self.conn.execute("DELETE FROM outbox_media WHERE entry=?", (entry["id"],))
 
-    def report(self, now, days, timezone="Europe/Moscow"):
+    def report(self, chat, now, days, timezone="Europe/Moscow"):
         zone = ZoneInfo(timezone)
         end = now.astimezone(zone).date()
         start = end - timedelta(days=days - 1)
         totals = {}
         pending = errors = 0
-        for row in self.conn.execute("SELECT * FROM meals"):
+        for row in self.conn.execute("SELECT * FROM meals WHERE chat IN (?,?)", self.diary_chats(chat)):
             day = datetime.fromtimestamp(row["eaten_at"], zone).date()
             if not start <= day <= end:
                 continue

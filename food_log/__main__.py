@@ -7,6 +7,7 @@ from zoneinfo import ZoneInfo
 
 from dotenv import load_dotenv
 
+from .limits import Limits
 from .service import Config, OpenAIAnalyzer, Service, TelegramAPI, TelegramError
 from .store import Store
 
@@ -51,12 +52,17 @@ def main():
                 setup(telegram)
                 return 0
             try:
+                limits = Limits.from_env(os.environ)
+            except ValueError as exc:
+                print(exc, file=sys.stderr)
+                return 2
+            try:
                 key = os.environ["OPENAI_API_KEY"].strip()
                 if not key:
                     raise ValueError
                 config = Config(token, key, os.getenv("OPENAI_MODEL", "gpt-4.1-mini"),
                     int(os.environ["TELEGRAM_CHAT_ID"]), int(os.environ["TELEGRAM_OWNER_ID"]),
-                    os.getenv("TIMEZONE", "Europe/Moscow"))
+                    os.getenv("TIMEZONE", "Europe/Moscow"), limits)
                 ZoneInfo(config.timezone)
                 if config.chat_id >= 0 or config.owner_id <= 0:
                     raise ValueError
@@ -68,9 +74,9 @@ def main():
             if telegram.call("getWebhookInfo").get("url"):
                 print("У бота настроен webhook. Используй нового бота или отключи прежнее подключение.", file=sys.stderr)
                 return 2
-            telegram.set_commands(config.chat_id, config.owner_id)
+            telegram.set_commands()
             store = Store(data / "food-log.sqlite3")
-            analyzer = OpenAIAnalyzer(config.openai_key, config.model)
+            analyzer = OpenAIAnalyzer(config.openai_key, config.model, max_output_tokens=limits.openai_max_output_tokens)
             Service(config, store, telegram, analyzer).run()
         except KeyboardInterrupt:
             print("\nБот остановлен. Дневник сохранён.")

@@ -4,7 +4,8 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
-from food_log.service import Config, Service, OpenAIAnalyzer, TelegramAPI
+from food_log.limits import Limits
+from food_log.service import Config, Service, OpenAIAnalyzer, TelegramAPI, TelegramError
 from food_log.store import Store
 from test_store import photo, result
 
@@ -16,6 +17,7 @@ class ServiceTests(unittest.TestCase):
         self.config = Config("telegram", "openai", "gpt-4.1-mini", -100, 7)
         self.tg = Mock()
         self.tg.download.return_value = b"image bytes"
+        self.tg.call.return_value = {"username": "my_food_blogger_bot"}
         self.ai = Mock()
         self.ai.analyze.return_value = result()
         self.service = Service(self.config, self.db, self.tg, self.ai)
@@ -29,9 +31,254 @@ class ServiceTests(unittest.TestCase):
                 "date": photo()["date"], "text": text}
 
     def ingest_message(self, msg, uid=100, edited=False):
+        now = msg.get("edit_date", msg["date"]) + 1
         self.service.receive([{"update_id": uid,
-                               "edited_message" if edited else "message": msg}])
-        self.service.ingest(now=msg.get("edit_date", msg["date"]) + 1)
+                               "edited_message" if edited else "message": msg}], now)
+        self.service.ingest(now)
+
+    def diary_message(self, chat, user, text, mid):
+        return dict(self.food_message(text, mid), chat={"id": chat, "type": "group"}, **{"from": {"id": user}})
+
+    def issue_invite(self):
+        msg = self.diary_message(7, 7, "/invite Маша", 10)
+        msg["chat"]["type"] = "private"
+        self.ingest_message(msg, 10)
+        return self.db.outgoing()[-1]["body"].splitlines()[-1]
+
+    def test_only_operator_can_issue_invites_in_private(self):
+        self.ingest_message(self.diary_message(-100, 7, "/invite", 9), 9)
+        msg = self.diary_message(8, 8, "/invite", 10)
+        msg["chat"]["type"] = "private"
+        self.ingest_message(msg, 10)
+        self.assertEqual(self.db.outgoing(), [])
+        code = self.issue_invite().split()[-1]
+        invite = self.db.conn.execute("SELECT digest FROM invites").fetchone()[0]
+        self.assertNotEqual(invite, code)
+        self.tg.send_text.return_value = {"message_id": 1}
+        self.service.deliver()
+        self.assertEqual(self.db.conn.execute("SELECT body FROM outbox").fetchone()[0], "")
+
+    def test_invite_requires_creator_and_can_activate_only_one_group(self):
+        command = self.issue_invite()
+        self.tg.check_private_group_creator.side_effect = [False, True]
+        for mid, chat in ((11, -200), (12, -200), (13, -300)):
+            self.ingest_message(self.diary_message(chat, 8, command, mid), mid)
+        self.assertEqual(self.db.owner(-200), 8)
+        self.assertIsNone(self.db.owner(-300))
+        self.assertEqual(self.tg.check_private_group_creator.call_count, 2)
+        self.assertIn("уже использовано", self.db.outgoing()[-1]["body"])
+
+    def test_invite_contains_complete_instructions_for_recipient(self):
+        command = self.issue_invite()
+        instructions = self.db.outgoing()[-1]["body"]
+        self.tg.call.assert_called_once_with("getMe")
+        self.assertIn("https://t.me/my_food_blogger_bot", instructions)
+        self.assertIn("Создай закрытую группу", instructions)
+        self.assertIn("отправь её в свою группу", instructions)
+        self.assertIn("Приглашение одноразовое. Действует до", instructions)
+        self.assertIn("пригласи тренера", instructions)
+        self.assertNotIn("Маша", instructions)
+        self.assertTrue(command.startswith("/activate@my_food_blogger_bot "))
+
+    def operator_message(self, text, mid):
+        msg = self.diary_message(7, 7, text, mid)
+        msg["chat"]["type"] = "private"
+        return msg
+
+    def test_owner_can_list_and_revoke_unused_invite_without_exposing_code(self):
+        command = self.issue_invite()
+        self.ingest_message(self.operator_message("/invites", 11), 11)
+        output = self.db.outgoing()[-1]["body"]
+        row = self.db.invites(1)[0]
+        self.assertIn("Маша", output)
+        self.assertIn(row["ref"], output)
+        self.assertNotIn(command.split()[-1], output)
+        unauthorized = self.operator_message(f"/revoke {row['ref']}", 12)
+        unauthorized["chat"]["id"] = unauthorized["from"]["id"] = 8
+        self.ingest_message(unauthorized, 12)
+        self.assertIsNone(self.db.invites(1)[0]["revoked"])
+        self.ingest_message(self.operator_message(f"/revoke {row['ref']}", 13), 13)
+        self.ingest_message(self.diary_message(-200, 8, command, 14), 14)
+        self.assertIsNotNone(self.db.invites(1)[0]["revoked"])
+        self.assertIsNone(self.db.owner(-200))
+        self.tg.check_private_group_creator.assert_not_called()
+
+    def test_revoke_activated_invite_stops_analysis_and_unsent_responses(self):
+        command = self.issue_invite()
+        self.tg.check_private_group_creator.return_value = True
+        self.ingest_message(self.diary_message(-200, 8, command, 11), 11)
+        self.ingest_message(self.diary_message(-200, 8, "/food обед", 12), 12)
+        row = self.db.invites(1)[0]
+        self.assertEqual(row["owner"], 8)
+        self.assertEqual(row["chat"], -200)
+        self.ingest_message(self.operator_message(f"/revoke {row['ref']}", 13), 13)
+        self.ingest_message(self.diary_message(-200, 8, "/food ужин", 14), 14)
+        self.assertEqual(self.db.pending_meals(-200), 1)
+        self.assertFalse(self.service.analyze_one(now=photo()["date"] + 2))
+        self.tg.send_text.return_value = {"message_id": 9}
+        self.service.deliver()
+        self.assertTrue(all(call.args[0] == 7 for call in self.tg.send_text.call_args_list))
+
+    def test_sustained_owner_flood_pauses_only_that_diary(self):
+        command = self.issue_invite()
+        self.tg.check_private_group_creator.return_value = True
+        self.ingest_message(self.diary_message(-200, 8, command, 11), 11)
+        now = photo()["date"] + 1
+        events = [{"update_id": i, "message": self.diary_message(-200, 8, "/food суп", i)}
+                  for i in range(1000, 1065)]
+        with self.assertLogs("food_log.service", level="WARNING"):
+            self.service.receive(events, now)
+        self.service.ingest(now)
+        self.assertEqual(self.db.diary(-200)["paused_until"], now + 900)
+        self.assertEqual(self.db.pending_meals(-200), 0)
+        self.ingest_message(self.diary_message(-100, 7, "/food каша", 1066), 1066)
+        self.assertTrue(self.service.analyze_one(now + 1))
+        resumed = self.diary_message(-200, 8, "/food суп", 1067)
+        resumed["date"] += 901
+        self.ingest_message(resumed, 1067)
+        self.assertTrue(self.service.analyze_one(now + 902))
+
+    def test_activation_flood_cannot_fill_inbox_or_call_telegram(self):
+        command = self.issue_invite()
+        now = photo()["date"] + 1
+        events = [{"update_id": i, "message": self.diary_message(-i, i, "/activate " + "x" * 24, i)}
+                  for i in range(1000, 1100)]
+        self.service.receive(events, now)
+        self.assertEqual(len(self.db.pending_updates()), 30)
+        self.service.ingest(now)
+        self.assertEqual(self.db.offset(), 1100)
+        self.tg.check_private_group_creator.assert_not_called()
+        self.tg.check_private_group_creator.return_value = True
+        self.ingest_message(self.diary_message(-200, 8, command, 1101), 1101)
+        self.assertEqual(self.db.owner(-200), 8)
+
+    def test_expensive_reports_have_a_separate_group_limit(self):
+        with patch("food_log.service.render_charts", return_value=[("", b"a"), ("", b"b")]) as render:
+            for mid in range(10, 15):
+                self.ingest_message(self.diary_message(-100, 8, "/week", mid), mid)
+        self.assertEqual(render.call_count, 2)
+        self.assertEqual(self.db.diary(-100)["paused_until"], 0)
+
+    def test_telegram_rate_limit_defers_only_affected_chat(self):
+        with self.db.conn:
+            self.db.queue(-200, 10, "Первый ответ")
+            self.db.queue(-200, 11, "Второй ответ")
+            self.db.queue(-100, 12, "Другой дневник")
+        self.tg.send_text.side_effect = [TelegramError(429, 40), {"message_id": 19}]
+        self.service.deliver(now=100)
+        self.tg.send_text.assert_called_with(-100, 12, "Другой дневник")
+        with self.db.conn:
+            self.db.queue(-200, 13, "Новый ответ")
+        self.assertEqual(self.db.outgoing(now=139), [])
+        self.assertEqual(len(self.db.outgoing(now=140)), 3)
+
+    def test_full_queue_allows_completion_of_an_existing_album(self):
+        first = dict(photo(), media_group_id="album")
+        second = dict(first, message_id=first["message_id"] + 1)
+        with patch.object(self.service, "limits", Limits.from_env({"FOOD_LOG_PENDING_MEALS_PER_DIARY": "1"})):
+            self.ingest_message(first, 9)
+            self.ingest_message(second, 10)
+            self.ingest_message(self.diary_message(-100, 7, "/food обед", 80), 11)
+        self.assertEqual(self.db.pending_meals(-100), 1)
+        self.assertEqual(self.db.conn.execute("SELECT COUNT(*) FROM photos").fetchone()[0], 2)
+
+    def test_invite_ttl_respects_environment_limit(self):
+        self.service.limits = Limits.from_env({"FOOD_LOG_INVITE_TTL_SECONDS": "60"})
+        command = self.issue_invite()
+        code = command.split()[-1]
+        now = photo()["date"] + 1
+        self.assertTrue(self.db.valid_invite(code, now + 59))
+        self.assertFalse(self.db.valid_invite(code, now + 60))
+
+    def test_analysis_uses_configured_total_photo_bytes(self):
+        self.service.limits = Limits.from_env({"FOOD_LOG_MAX_MEAL_PHOTO_BYTES": "1000"})
+        msg = photo()
+        self.ingest_message(msg)
+        self.assertTrue(self.service.analyze_one(msg["date"] + 5))
+        self.assertEqual(self.tg.download.call_args.kwargs["max_bytes"], 1000)
+
+    def test_oversized_photo_skips_openai_without_retry(self):
+        from food_log.service import MediaLimitError
+
+        self.tg.download.side_effect = MediaLimitError
+        msg = photo()
+        self.ingest_message(msg)
+        self.assertTrue(self.service.analyze_one(msg["date"] + 5))
+        self.ai.analyze.assert_not_called()
+        self.assertIsNone(self.db.conn.execute("SELECT 1 FROM analysis_usage").fetchone())
+        self.assertFalse(self.service.analyze_one(msg["date"] + 10))
+
+    def test_expired_invite_and_activation_in_existing_group(self):
+        command = self.issue_invite()
+        self.ingest_message(self.diary_message(-100, 8, command, 11), 11)
+        self.assertEqual(self.db.owner(-100), 7)
+        self.assertTrue(self.db.valid_invite(command.split()[-1], photo()["date"] + 2))
+        msg = self.diary_message(-200, 8, command, 12)
+        msg["date"] += 86400
+        self.ingest_message(msg, 12)
+        self.assertIsNone(self.db.owner(-200))
+        self.tg.check_private_group_creator.assert_not_called()
+
+    def test_reports_goals_and_corrections_are_isolated_by_group(self):
+        command = self.issue_invite()
+        self.tg.check_private_group_creator.return_value = True
+        self.ingest_message(self.diary_message(-200, 8, command, 11), 11)
+        for chat, user, description, goal in ((-100, 7, "каша", 2200), (-200, 8, "суп", 1800)):
+            self.ingest_message(self.diary_message(chat, user, f"/food {description}", 20))
+            self.ingest_message(self.diary_message(chat, user, f"/goal {goal}", 21))
+            self.assertTrue(self.service.analyze_one(now=photo()["date"] + 2))
+        self.ingest_message(self.diary_message(-200, 7, "/goal 999", 22))
+        reply = self.diary_message(-200, 7, "съел половину", 22)
+        reply["reply_to_message"] = {"message_id": 20}
+        self.ingest_message(reply)
+        self.assertFalse(self.service.analyze_one(now=photo()["date"] + 3))
+        for command, renderer in (("/today", "render_daily_charts"), ("/week", "render_charts")):
+            with patch(f"food_log.service.{renderer}", return_value=[("", b"a"), ("", b"b")]) as render:
+                for chat, goal in ((-100, 2200), (-200, 1800)):
+                    self.ingest_message(self.diary_message(chat, 9, command, 23))
+                    args = render.call_args.args
+                    day = args[0] if command == "/today" else args[0][-1]
+                    self.assertEqual(len(day["meals"]), 1)
+                    self.assertEqual(args[-1], goal)
+        reply["from"]["id"] = 8
+        self.ingest_message(reply)
+        self.assertTrue(self.service.analyze_one(now=photo()["date"] + 4))
+        self.assertEqual(self.ai.analyze.call_args.kwargs["notes"], ["суп", "съел половину"])
+
+    def test_migrated_group_keeps_diary_and_routes_pending_reply(self):
+        self.ingest_message(self.diary_message(-100, 7, "/goal 2100", 10), 10)
+        self.ingest_message(self.diary_message(-100, 7, "/food каша", 11), 11)
+        self.assertTrue(self.service.analyze_one(now=photo()["date"] + 2))
+        migration = dict(self.diary_message(-100, 7, "", 12), migrate_to_chat_id=-100123)
+        self.ingest_message(migration, 12)
+        self.assertEqual(self.db.goal(-100123), 2100)
+        self.assertIsNone(self.db.owner(-100))
+        self.tg.send_text.side_effect = [{"message_id": 3}, {"message_id": 4}]
+        self.service.deliver()
+        self.assertEqual(self.tg.send_text.call_args.args[:2], (-100123, None))
+        reply = self.diary_message(-100123, 7, "съел половину", 5)
+        reply["reply_to_message"] = {"message_id": 4}
+        self.ingest_message(reply, 13)
+        self.assertTrue(self.service.analyze_one(now=photo()["date"] + 4))
+        self.assertEqual(self.ai.analyze.call_args.kwargs["notes"], ["каша", "съел половину"])
+
+    def test_removed_bot_in_one_group_does_not_block_delivery_to_another(self):
+        with self.db.conn:
+            self.db.queue(-200, 10, "Первый ответ")
+            self.db.queue(-100, 10, "Второй ответ")
+        self.tg.send_text.side_effect = [TelegramError(403), {"message_id": 11}]
+        with self.assertLogs("food_log.service", level="WARNING"):
+            self.service.deliver()
+        self.assertEqual(self.db.outgoing(), [])
+        self.tg.send_text.assert_called_with(-100, 10, "Второй ответ")
+
+    def test_unexpected_api_rejection_keeps_pending_report(self):
+        with self.db.conn:
+            self.db.queue_album(-100, 10, "Отчёт", [b"one", b"two"])
+        self.tg.send_album.side_effect = TelegramError(400)
+        with self.assertRaises(TelegramError):
+            self.service.deliver()
+        self.assertEqual(self.db.outgoing()[0]["images"], [b"one", b"two"])
 
     def test_food_creates_separate_meal_without_images_and_keeps_time(self):
         self.db.add_photo(photo(), now=0)
@@ -144,7 +391,7 @@ class ServiceTests(unittest.TestCase):
         self.assertEqual(meal["eaten_at"], msg["date"] - 86400)
         self.assertEqual(meal["original_at"], msg["date"])
         self.assertEqual(self.ai.analyze.call_args.kwargs["context"]["category"], "Ужин")
-        days = self.db.daily(datetime.fromtimestamp(msg["date"], timezone.utc), 2)
+        days = self.db.daily(-100, datetime.fromtimestamp(msg["date"], timezone.utc), 2)
         self.assertIsNone(days[-1]["totals"])
         self.assertEqual(days[-2]["totals"]["kcal"], 195)
         self.assertIn("14.11.2026", self.db.outgoing()[0]["body"])
@@ -344,10 +591,10 @@ class ServiceTests(unittest.TestCase):
                "date": photo()["date"], "text": "/goal 2300"}
         self.service.receive([{"update_id": 3, "message": msg}])
         self.service.ingest(now=0)
-        self.assertEqual(self.db.goal(), 2300)
+        self.assertEqual(self.db.goal(-100), 2300)
 
     def test_goal_without_value_shows_current_goal_and_edit_hint(self):
-        self.db.set_goal(2200)
+        self.db.set_goal(-100, 2200)
         msg = {"chat": {"id": -100}, "from": {"id": 7}, "message_id": 31,
                "date": photo()["date"], "text": "/goal"}
         self.service.receive([{"update_id": 4, "message": msg}])
@@ -359,7 +606,7 @@ class ServiceTests(unittest.TestCase):
     def test_other_members_cannot_change_goal_food_or_use_owner_commands(self):
         meal = self.db.add_photo(photo(), now=0)
         self.db.finish(meal, result(), "text")
-        self.db.set_goal(2200)
+        self.db.set_goal(-100, 2200)
         queued_before = len(self.db.outgoing())
         updates = []
         for index, text in enumerate(("/goal 2300", "/whoami", "съел всё"), 1):
@@ -372,7 +619,7 @@ class ServiceTests(unittest.TestCase):
         updates.append({"update_id": 6, "message": other_photo})
         self.service.receive(updates)
         self.service.ingest(now=10)
-        self.assertEqual(self.db.goal(), 2200)
+        self.assertEqual(self.db.goal(-100), 2200)
         self.assertEqual(self.db.notes(meal), [])
         responses = self.db.outgoing()[queued_before:]
         self.assertEqual(len(responses), 1)
@@ -381,7 +628,7 @@ class ServiceTests(unittest.TestCase):
         self.ai.analyze.assert_not_called()
 
     def test_other_members_can_view_reports_goal_and_help(self):
-        self.db.set_goal(2200)
+        self.db.set_goal(-100, 2200)
         now = photo()["date"]
         for index, text in enumerate(("/today", "/week", "/goal", "/help"), 1):
             self.service.receive([{"update_id": index, "message": {
@@ -395,7 +642,7 @@ class ServiceTests(unittest.TestCase):
         self.ai.analyze.assert_not_called()
 
     def test_bot_other_chat_and_edited_commands_are_ignored(self):
-        self.db.set_goal(2200)
+        self.db.set_goal(-100, 2200)
         base = {"chat": {"id": -100}, "from": {"id": 8}, "message_id": 60,
                 "date": photo()["date"], "text": "/goal 2300"}
         updates = [
@@ -405,7 +652,7 @@ class ServiceTests(unittest.TestCase):
         ]
         self.service.receive(updates)
         self.service.ingest(now=0)
-        self.assertEqual(self.db.goal(), 2200)
+        self.assertEqual(self.db.goal(-100), 2200)
         self.assertEqual(self.db.outgoing(), [])
 
     def test_today_queues_album_and_passes_previous_seven_days_excluding_today(self):
@@ -430,13 +677,13 @@ class ServiceTests(unittest.TestCase):
             Config("telegram", "openai", "gpt-4.1-mini", -100, 7, coach_ids=(8,))
 
     def test_invalid_goal_does_not_replace_saved_value(self):
-        self.db.set_goal(2200)
+        self.db.set_goal(-100, 2200)
         for n, text in enumerate(("/goal nan", "/goal -1", "/goal 1e100"), 1):
             msg = {"chat": {"id": -100}, "from": {"id": 7}, "message_id": 40+n,
                    "date": photo()["date"], "text": text}
             self.service.receive([{"update_id": 10+n, "message": msg}])
             self.service.ingest(now=0)
-        self.assertEqual(self.db.goal(), 2200)
+        self.assertEqual(self.db.goal(-100), 2200)
 
     def test_week_queues_one_album_with_two_pngs_and_period(self):
         msg = {"chat": {"id": -100}, "from": {"id": 7}, "message_id": 50,
@@ -524,12 +771,21 @@ class TelegramTests(unittest.TestCase):
             return httpx.Response(200, json={"ok": True, "result": True})
 
         with httpx.Client(transport=httpx.MockTransport(handle)) as client:
-            TelegramAPI("fake-token", client=client).set_commands(-100, 7)
+            TelegramAPI("fake-token", client=client).set_commands()
         payload = json.loads(calls[0].content)
         self.assertTrue(calls[0].url.path.endswith("/setMyCommands"))
-        self.assertEqual(payload["scope"], {"type": "chat", "chat_id": -100})
+        self.assertEqual(payload["scope"], {"type": "all_group_chats"})
         self.assertEqual([item["command"] for item in payload["commands"]],
                          ["food", "today", "week", "goal", "help"])
+
+    def test_activation_checks_for_group_creator_and_public_username(self):
+        telegram = TelegramAPI("fake-token", client=Mock())
+        telegram.call = Mock(side_effect=[{"active_usernames": ["public"]}, {},
+            [{"user": {"id": 8}, "status": "administrator"}, {"user": {"id": 7}, "status": "creator"}],
+            {}, [{"user": {"id": 8}, "status": "creator"}]])
+        self.assertFalse(telegram.check_private_group_creator(-100, 8))
+        self.assertFalse(telegram.check_private_group_creator(-100, 8))
+        self.assertTrue(telegram.check_private_group_creator(-100, 8))
 
     def test_long_poll_and_photo_upload_use_expected_api(self):
         import httpx
